@@ -12,7 +12,7 @@ All notable changes to this project are listed here. Format: [Keep a Changelog](
 - Non-strict mode (threshold > 0) reported each conflict pair twice. Each pair is now reported once, in a fixed order (chromosome, start, end, ID).
 - A second conflict assessment kept the old results and stale `post_selection_overlap` flags. It now replaces them.
 - Without IntervalTree, non-strict conflict detection was skipped. A sweep-line fallback now gives the same results.
-- The README overlap check always printed 0, because `bedtools intersect -a - -b -` reads stdin twice. The new command counts pairs correctly and stops with an error when a step fails.
+- The README overlap check gave wrong counts (for example 0 for an output with 3 overlapping gene pairs), because `bedtools intersect -a - -b -` reads stdin twice. The new command counts pairs correctly and stops with an error when a step fails.
 
 ### Changed
 
