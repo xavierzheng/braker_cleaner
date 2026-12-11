@@ -21,7 +21,7 @@ Modules:
 - tests: Comprehensive test suite
 """
 
-__version__ = "2.0.0"
+__version__ = "0.0.0"
 __author__ = "Gene Curation Pipeline Team"
 
 # Import main components for easy access
