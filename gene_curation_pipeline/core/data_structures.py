@@ -171,6 +171,22 @@ class Transcript:
         """Get amino acid sequence length."""
         return len(self.aa_sequence.rstrip('*'))  # Exclude stop codon
     
+    def expand_bounds_to_features(self) -> bool:
+        """Grow start/end so the transcript contains all its exons and CDS.
+
+        This is the single definition of the transcript interval used for overlap
+        checks and export. It never shrinks the interval, so UTR bounds are kept.
+        Returns True (and flags the transcript) when the bounds changed.
+        """
+        features = self.exons + self.cds_regions
+        new_start = min([self.start] + [f.start for f in features])
+        new_end = max([self.end] + [f.end for f in features])
+        if (new_start, new_end) == (self.start, self.end):
+            return False
+        self.start, self.end = new_start, new_end
+        self.quality_flags.add("transcript_bounds_extended_to_features")
+        return True
+
     def add_quality_flag(self, flag: str) -> None:
         """Add a quality flag."""
         self.quality_flags.add(flag)

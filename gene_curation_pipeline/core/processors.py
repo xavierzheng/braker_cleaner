@@ -38,7 +38,10 @@ class AnnotationCurator:
             # Process stop codon integration
             if transcript.stop_codon:
                 self._process_codon_integration(transcript, transcript.stop_codon, 'stop')
-    
+
+            # Codon merging can move exon/CDS ends past the transcript ends.
+            transcript.expand_bounds_to_features()
+
     def _ensure_cds_have_exons(self, transcript: Transcript) -> None:
         """Ensure all CDS regions have corresponding exons."""
         if not transcript.cds_regions:
@@ -309,23 +312,14 @@ class TranscriptSelector:
     
     def select_representative(self, gene: Gene) -> Optional[Transcript]:
         """Select representative transcript for a gene using sequence-first approach with hard filtering."""
-        if not gene.transcripts:
-            return None
-        
-        # Step 1: Filter by sequence quality only (hard filtering - no fallback)
-        quality_transcripts = self._filter_by_quality(gene.transcripts)
-        
-        if not quality_transcripts:
+        # Same ranking as strict mode (quality filter, hash-group size, AA length, CDS
+        # length, span, ID), so the pick does not depend on transcript order in the file.
+        ranked = self._rank_gene_candidates(gene)
+        if not ranked:
             # No transcripts meet quality criteria - gene will be excluded from output
             return None
-        
-        # Step 2: Group by sequence similarity (MD5 hash)
-        hash_groups = self._group_by_sequence_hash(quality_transcripts)
-        
-        # Step 3: Select from most frequent hash group within this gene
-        best_group = max(hash_groups.values(), key=len)
-        representative = max(best_group, key=lambda t: len(t.aa_sequence))
-        
+        representative = ranked[0][0]
+
         # Mark as representative
         gene.set_representative(representative)
         
@@ -480,66 +474,63 @@ class TranscriptSelector:
         return selected_count
     
     def assess_spatial_conflicts(self, genes: Dict[str, Gene]) -> None:
-        """Assess spatial conflicts between selected representatives (post-selection)."""
-        if not INTERVALTREE_AVAILABLE:
-            logging.warning("IntervalTree not available, skipping spatial conflict detection")
-            return
-        
-        # Build interval tree with representatives only
-        representatives = []
+        """Assess spatial conflicts between selected representatives (post-selection).
+
+        Each unordered pair of overlapping representatives from different genes is
+        recorded once, in chromosome/position order. Earlier results are replaced.
+        """
+        self.spatial_conflicts = []
+        for gene in genes.values():
+            for transcript in gene.transcripts:
+                transcript.quality_flags.discard("post_selection_overlap")
+
+        by_chrom: Dict[str, List[Transcript]] = defaultdict(list)
         for gene in genes.values():
             if gene.representative:
-                representatives.append(gene.representative)
-        
-        # Group by chromosome for efficiency
-        chrom_trees = defaultdict(lambda: IntervalTree())
-        
-        for transcript in representatives:
-            chrom_trees[transcript.chrom].addi(
-                transcript.start, transcript.end, transcript
-            )
-        
-        # Detect overlaps
+                by_chrom[gene.representative.chrom].append(gene.representative)
+
         conflicts_detected = 0
-        for chrom, tree in chrom_trees.items():
-            for transcript in representatives:
-                if transcript.chrom != chrom:
+        for chrom in sorted(by_chrom):
+            representatives = sorted(by_chrom[chrom], key=lambda t: (t.start, t.end, t.id))
+            for i, j in self._overlapping_index_pairs(representatives):
+                t1, t2 = representatives[i], representatives[j]
+                # Skip self-overlaps and same-gene overlaps
+                if t1.id == t2.id or t1.gene_id == t2.gene_id:
                     continue
-                
-                overlaps = tree.overlap(transcript.start, transcript.end)
-                for interval in overlaps:
-                    other_transcript = interval.data
-                    
-                    # Skip self-overlaps and same-gene overlaps
-                    if (other_transcript.id == transcript.id or 
-                        other_transcript.gene_id == transcript.gene_id):
-                        continue
-                    
-                    # Check if overlap is significant
-                    if self._is_significant_overlap(transcript, other_transcript):
-                        self._record_spatial_conflict(transcript, other_transcript)
-                        conflicts_detected += 1
-        
+                if self._is_significant_overlap(t1, t2):
+                    self._record_spatial_conflict(t1, t2)
+                    conflicts_detected += 1
+
         logging.info(f"Detected {conflicts_detected} spatial conflicts (post-selection)")
-    
+
+    def _overlapping_index_pairs(self, transcripts: List[Transcript]) -> List[Tuple[int, int]]:
+        """Sorted (i, j), i < j, of transcripts sharing >= 1 bp; input sorted by start."""
+        pairs = []
+        if INTERVALTREE_AVAILABLE:
+            # IntervalTree is half-open [start, end); GFF is closed, so use end + 1.
+            tree = IntervalTree()
+            for i, t in enumerate(transcripts):
+                tree.addi(t.start, t.end + 1, i)
+            for i, t in enumerate(transcripts):
+                pairs.extend((i, iv.data) for iv in tree.overlap(t.start, t.end + 1) if iv.data > i)
+        else:
+            # Sweep line: an earlier transcript overlaps t when it ends at or after t.start.
+            active: List[int] = []
+            for j, t in enumerate(transcripts):
+                active = [i for i in active if transcripts[i].end >= t.start]
+                pairs.extend((i, j) for i in active)
+                active.append(j)
+        return sorted(pairs)
+
     def _is_significant_overlap(self, t1: Transcript, t2: Transcript) -> bool:
-        """Check if overlap between transcripts is significant."""
-        overlap_start = max(t1.start, t2.start)
-        overlap_end = min(t1.end, t2.end)
-        
-        if overlap_start >= overlap_end:
+        """Reciprocal overlap on 1-based inclusive coordinates."""
+        if t1.chrom != t2.chrom:
             return False
-        
-        overlap_length = overlap_end - overlap_start
-        t1_length = t1.end - t1.start
-        t2_length = t2.end - t2.start
-        
-        # Reciprocal overlap check
-        overlap_ratio_1 = overlap_length / t1_length
-        overlap_ratio_2 = overlap_length / t2_length
-        
-        return (overlap_ratio_1 >= self.overlap_threshold and 
-                overlap_ratio_2 >= self.overlap_threshold)
+        overlap_bp = min(t1.end, t2.end) - max(t1.start, t2.start) + 1
+        if overlap_bp <= 0:
+            return False
+        return (overlap_bp / t1.length >= self.overlap_threshold and
+                overlap_bp / t2.length >= self.overlap_threshold)
     
     def _record_spatial_conflict(self, t1: Transcript, t2: Transcript) -> None:
         """Record a spatial conflict for tracking."""

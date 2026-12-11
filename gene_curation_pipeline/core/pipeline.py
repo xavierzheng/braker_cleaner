@@ -160,6 +160,10 @@ class GeneCurationPipeline:
                 
                 if not self.config.enable_codon_integration:
                     logging.info("Codon integration disabled, skipping curation")
+                    # Input exons/CDS outside their transcript row would still be exported.
+                    for gene in self.genes.values():
+                        for transcript in gene.transcripts:
+                            transcript.expand_bounds_to_features()
                     return
                 
                 # Initialize curator

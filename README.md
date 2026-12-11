@@ -19,7 +19,7 @@ Clean BRAKER gene models by selecting one representative transcript per gene, va
   - `intervaltree` (recommended)
   - `PyYAML` (optional, only if using YAML config files)
 
-If `intervaltree` is missing, overlap logic falls back to a slower path.
+If `intervaltree` is missing, overlap logic falls back to a pure-Python path with the same results.
 
 ## Installation
 
@@ -47,7 +47,7 @@ python pipeline_cli.py \
   --gene-model example_data/braker.gff3 \
   --cds example_data/braker.cds.fa \
   --aa example_data/braker.aa \
-  --genome /path/to/genome.fa \
+  --genome example_data/genome.fa \
   --output-dir braker_cleaned
 ```
 
@@ -58,7 +58,10 @@ python pipeline_cli.py \
 
 - `--overlap-threshold FLOAT` (default: `0.5`, allowed range: `0..1`)
   - `0`: strict non-overlap mode. Output representatives are forced to be non-overlapping across genes.
-  - `>0`: overlap is assessed/flagged by reciprocal overlap threshold.
+  - `>0`: overlap is assessed/flagged by reciprocal overlap threshold (report only; selection is not changed).
+    Coordinates are 1-based and inclusive: `overlap_bp = min(end_a, end_b) - max(start_a, start_b) + 1`,
+    and a pair is reported when `overlap_bp / length_a >= threshold` and `overlap_bp / length_b >= threshold`
+    (`length = end - start + 1`). Each pair of genes is reported once.
 
 - `--config PATH`
   - JSON or YAML config file.
@@ -80,6 +83,10 @@ Behavior:
 - The pipeline tries alternative valid transcripts per gene to avoid genomic overlap with already selected representatives.
 - If no valid non-overlapping candidate exists for a gene, that gene is excluded from cleaned output.
 - Excluded genes appear in `manual_review_transcripts.txt`.
+- Overlap means at least one shared base of the full transcript span (UTRs and introns included), on the same
+  chromosome, on either strand. Adjacent genes (`end_a + 1 == start_b`) do not overlap.
+- The span used for this check is the span written to the output: after codon integration, a transcript is
+  extended to contain all of its exons and CDS (flag `transcript_bounds_extended_to_features`).
 
 ### Napkin Explanation: Which Gene Is Kept, and Why?
 
@@ -92,7 +99,7 @@ Think of strict mode as a greedy placement process:
    - If it overlaps, try the next candidate from that same gene.
    - If all candidates overlap, mark that gene as `unresolved_spatial_overlap`.
 
-Ranking priority used by the code:
+Ranking priority used by the code (non-strict mode uses the same ranking to pick each gene's representative):
 
 1. Larger AA-hash group size (more redundant support within the gene)
 2. Longer AA length
@@ -143,6 +150,8 @@ Common flags:
 - `post_selection_overlap`: overlap detected during non-strict overlap assessment (`--overlap-threshold > 0`).
 - `unresolved_spatial_overlap`: transcript could not be placed in strict non-overlap mode (`--overlap-threshold 0`).
 - `created_exon_for_cds`: exon was created to cover CDS.
+- `transcript_bounds_extended_to_features`: transcript start/end extended to contain its exons/CDS (for example after a
+  start/stop codon was merged outside the original transcript row, or input exons lay outside it).
 - `redundant_start_codon_removed`, `redundant_stop_codon_removed`: codon already covered by existing exon/CDS.
 - `merged_start_codon_with_adjacent`, `merged_stop_codon_with_adjacent`: codon merged into adjacent feature.
 - `created_start_codon_features`, `created_stop_codon_features`: new exon/CDS created for codon.
@@ -156,13 +165,20 @@ python pipeline_cli.py \
   --gene-model example_data/braker.gff3 \
   --cds example_data/braker.cds.fa \
   --aa example_data/braker.aa \
-  --genome /path/to/genome.fa \
+  --genome example_data/genome.fa \
   --min-length 20 \
   --overlap-threshold 0 \
   --output-dir braker_cleaned
 ```
 
-`example_data/` does not include a genome FASTA, so `--genome` must point to your own reference genome.
+`example_data/` is synthetic: a random genome (6 chromosomes, 15 kb) with 16 genes and 17 transcripts written as
+real ORFs (ATG ... stop), in GFF3 and GTF, with matching CDS and protein FASTA. It contains no data from any real
+organism. It is made by `build_fixture()` in `gene_curation_pipeline/tests/test_end_to_end_overlap.py` (seed `20261211`),
+and a test checks that the files still match it. It includes the overlap cases used in the tests (codon merged past
+the mRNA row on both strands, identical coordinates, one shared base, adjacent genes, an alternative isoform).
+
+Expected result of the command above: 11 genes kept, and `gB`, `gD`, `gH`, `gL`, `gP` listed in
+`manual_review_transcripts.txt` with `unresolved_spatial_overlap`.
 
 ## Quick Validation Commands
 
@@ -172,21 +188,32 @@ Count gene features:
 awk 'BEGIN{FS=OFS="\t"} $3=="gene" {n++} END{print n+0}' cleaned.gff3
 ```
 
-Check strict pairwise overlaps (should be `0` in strict mode):
+Check strict pairwise overlaps (should be `0` in strict mode). Works for `cleaned.gff3` and `cleaned.gtf`,
+needs only `bash`, `awk` and `sort`, and counts each overlapping gene pair once (identical coordinates,
+one shared base and opposite strands all count; different chromosomes do not):
 
 ```bash
-awk 'BEGIN{FS=OFS="\t"} $3=="gene" {
-  id=""; if(match($9,/ID=[^;]+/)){id=substr($9,RSTART+3,RLENGTH-3)};
-  print $1,$4-1,$5,id,".",$7
-}' cleaned.gff3 \
-| bedtools sort -i - \
-| bedtools intersect -a - -b - -wa -wb \
-| awk 'BEGIN{FS=OFS="\t"}
-  !($1==$7 && $2==$8 && $3==$9 && $4==$10) {
-    a=$1":"$2"-"$3":"$4; b=$7":"$8"-"$9":"$10;
-    if (a<b) c++
-  }
-  END{print c+0}'
+f=cleaned.gff3   # or cleaned.gtf
+(
+  set -o pipefail
+  n=$(awk -F'\t' -v OFS='\t' '$3=="gene"{print $1,$4,$5}' "$f" \
+    | sort -t$'\t' -k1,1 -k2,2n \
+    | awk -F'\t' '$1!=chrom{split("",open_end); chrom=$1}
+        {for(k in open_end) if(open_end[k]<$2) delete open_end[k]
+         for(k in open_end) pairs++
+         open_end[NR]=$3}
+        END{print pairs+0}') || { echo "ERROR: overlap check failed; no count reported" >&2; exit 1; }
+  echo "$n"
+)
+```
+
+If any step fails (for example a missing file), it prints an error and no count.
+
+A fuller independent check of an output folder (overlaps, gene/transcript/feature containment, ID agreement
+between annotation, CDS and protein FASTA, CDS rebuilt from the genome, translation, CDS phase):
+
+```bash
+python gene_curation_pipeline/tests/output_validator.py OUTPUT_DIR --genome genome.fa --strict
 ```
 
 ## Common Failure Causes
@@ -201,4 +228,10 @@ Run tests:
 
 ```bash
 python -m unittest discover -s gene_curation_pipeline/tests -v
+```
+
+Print the output-level audit table for the synthetic end-to-end fixture:
+
+```bash
+python -m gene_curation_pipeline.tests.test_end_to_end_overlap
 ```

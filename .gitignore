@@ -1,0 +1,16 @@
+# Internal evaluation results (not for GitHub)
+audit_evidence/
+spatial_overlap_audit.md
+
+# Internal notes
+goal.md
+CLAUDE_old.md
+
+# Local tool state (Claude Code / Codex check)
+.claude/
+
+# Generated files
+__pycache__/
+*.pyc
+*.fai
+slurm_logs/
